@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Private / never publish — data, state, logs, secrets
+# (this repo is a framework excerpt; the following are intentionally not tracked)
+data/
+state/
+*.parquet
+*.zip
+*.csv
+.env
+*.key
+secrets.*
+
+# Local research outputs (only the curated example cycle is tracked)
+reports/CYCLE_*/report.html
+reports/CYCLE_*/report_narrative.json
+reports/CYCLE_*/_run.log
+reports/index.html
+truealpha/

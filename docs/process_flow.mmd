@@ -1,0 +1,61 @@
+%% alpha_harness — the self-tuning alpha-research loop
+%% Paste into https://mermaid.live to export PNG/SVG, or open process_flow.html
+flowchart TD
+    SCHED([⏱ Scheduled tick · every 3h · headless]):::trigger --> ORCH[orchestrate_tick.py<br/>one tick = one structured record]:::orch
+
+    ORCH --> SCOUT
+    subgraph A[" Track A · SCOUT — cheap model, runs every tick "]
+        SCOUT[Web search:<br/>papers · practitioner posts · macro news]:::scout --> NORM[Normalize to card schema]:::scout --> DEDUP{New vs<br/>registry?}:::dec
+    end
+    DEDUP -- duplicate --> DROP["Drop — &quot;nothing new&quot; is a valid result"]:::dead
+    DEDUP -- new --> INBOX[(idea_inbox.jsonl)]:::store
+
+    INBOX --> TRIAGE
+    subgraph B[" Track B · TRIAGE — deterministic Python · $0 · every tick "]
+        TRIAGE{Classify<br/>each card}:::dec
+    end
+    TRIAGE -- "vague / not PIT-safe" --> REJ[REJECT_UNTESTABLE]:::dead
+    TRIAGE -- "exact / fuzzy match" --> REJD[REJECT_DUPLICATE]:::dead
+    TRIAGE -- "on-panel but below bar" --> WL[(WATCHLIST)]:::store
+    TRIAGE -- "blocked by missing data" --> CDATA
+    TRIAGE -- "fresh · on-panel · priority ≥ 6" --> PREREG
+
+    subgraph C[" Track C · DATA-UNLOCK — build NEW point-in-time inputs "]
+        CDATA[Scored backlog ·<br/>ONE active build]:::data --> BUILD[Build PIT panel + unit tests<br/>no paywall / ToS bypass]:::data --> NEWCOL[(New PIT factor column)]:::store
+    end
+    NEWCOL -. "unlocks a new research lane" .-> PREREG
+
+    subgraph D[" Track D · VALIDATION — full audit · only when a candidate exists "]
+        PREREG["🧊 Pre-register &amp; FREEZE<br/>prereg.json · sha256 · 3–8 designs"]:::freeze --> BT[Real backtest on PIT panel<br/>L/S spread + long-only book]:::test
+        BT --> GATES{{"Audit battery — frozen gates<br/>G1 predictive t&gt;2 · G3 beats synthetic null PSR<br/>G4 DSR&gt;0.95 deflated by CUMULATIVE trials<br/>G5 cost survives · G7 not a sector bet<br/>G8 holdable long-only IR&gt;0<br/>IS/OOS split · FF5+Mom residual-α"}}:::gate
+    end
+
+    GATES --> SURV{Survivor?}:::dec
+    SURV -- yes --> REFUTE["⚔ Adversarial refutation<br/>Opus · default-to-REFUTE"]:::refute
+    SURV -- no --> VERDICT
+    REFUTE --> VERDICT{{Verdict}}:::gate
+
+    VERDICT -- PASS --> PROMOTE[Auto-promote → truealpha/]:::pass
+    PROMOTE --> HUMAN[["Human-gated live-readiness<br/>→ paper-deploy — SEPARATE step"]]:::human
+    VERDICT -- "MARGINAL / NO_PASS" --> ARCHIVE[Archive · honest write-up]:::dead
+
+    ARCHIVE --> REG[(tested_ideas.jsonl<br/>NEVER re-test)]:::store
+    PROMOTE --> REG
+    REG --> STRAT[/"Update STRATEGY.md<br/>open / close 'lanes' · seed next backlog"/]:::loop
+    STRAT --> BAR["⬆ DSR bar RISES<br/>n_trials += designs tested"]:::loop
+    BAR -. "next cycle: harder bar, better-aimed search" .-> ORCH
+
+    classDef trigger fill:#1f2937,stroke:#0f172a,color:#ffffff
+    classDef orch fill:#334155,stroke:#0f172a,color:#ffffff
+    classDef scout fill:#dbeafe,stroke:#2563eb,color:#0b3a82
+    classDef data fill:#fef3c7,stroke:#d97706,color:#7c4a03
+    classDef test fill:#e0e7ff,stroke:#4f46e5,color:#1e1b4b
+    classDef freeze fill:#cffafe,stroke:#0891b2,color:#083344
+    classDef gate fill:#ede9fe,stroke:#7c3aed,color:#3b0764
+    classDef refute fill:#fae8ff,stroke:#a21caf,color:#4a044e
+    classDef dec fill:#f1f5f9,stroke:#64748b,color:#0f172a
+    classDef store fill:#f8fafc,stroke:#94a3b8,color:#0f172a
+    classDef dead fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
+    classDef pass fill:#dcfce7,stroke:#16a34a,color:#14532d
+    classDef human fill:#d1fae5,stroke:#059669,color:#064e3b
+    classDef loop fill:#ffedd5,stroke:#ea580c,color:#7c2d12
