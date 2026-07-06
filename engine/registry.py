@@ -34,7 +34,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent          # alpha_harness/
-STATE = ROOT / "state"
+STATE = Path(os.environ.get("ALPHA_STATE_DIR", str(ROOT / "state")))
 # Override with env ALPHA_REGISTRY_FILE (e.g. "smoke.jsonl") for throwaway/dry runs.
 REGISTRY_PATH = STATE / os.environ.get("ALPHA_REGISTRY_FILE", "tested_ideas.jsonl")
 FACTOR_LAB = ROOT.parent / "factor_lab"
@@ -45,7 +45,7 @@ VERDICTS = {"SURVIVES", "PASS", "MARGINAL", "NO_PASS", "DEAD", "IN_PROGRESS"}
 
 # Where the IDEA came from, independent of `source` (the URL/handle). Lets the program
 # measure whether ideas it derived ITSELF beat ideas lifted from others — the "learn to
-# find alpha by yourself" loop. See docs/SOURCE_CATALOG.md for the taxonomy.
+# find alpha by yourself" loop.
 #   external     - mechanism lifted from an outside source (paper / post / venue); cite it.
 #   self_derived - the harness generated it by reasoning over its own registry + principles.
 #   hybrid       - external mechanism, but the specific interaction/conditioning is self-derived.
@@ -115,16 +115,105 @@ def dedup_key(family: str, signal_spec: str) -> str:
 
 # Core backtest params that change a design's identity (cost/cadence/selection).
 _BT_CORE = ("n_q", "schedule", "cost_bps", "borrow_bps", "band_exit", "long_short")
+# Universe/construction SEARCH AXES (2026-07-01): part of a design's identity too — a small-cap or
+# sector-balanced variant of a tested signal is a genuinely NEW direction, not a duplicate. They
+# enter the canonical basis ONLY when non-default so every pre-existing default-cell hash is
+# preserved (backward compatible with the whole registry).
+_BT_AXES = ("cap_subset", "sector_balanced")
+
+# Canonical defaults for the backtest axes — the single source of truth (run_cycle_tests.DEFAULT_BT
+# mirrors this dict). canonical_key() normalizes against these so the same design hashes identically
+# whether a card omitted a default or spelled it out (and 25 vs 25.0 can't split a key).
+BT_DEFAULTS = {"n_q": 10, "schedule": "M", "cost_bps": 25.0, "borrow_bps": 50.0,
+               "band_exit": 0.30, "long_short": True,
+               "cap_subset": None, "sector_balanced": False}
+
+# The axes that define a search DIRECTION (universe x cadence x construction). Cost level is
+# deliberately excluded: raising cost_bps on the same cell is a stricter test, not a new direction.
+_DIRECTION_KEYS = ("cap_subset", "schedule", "long_short", "sector_balanced", "n_q")
+
+
+def _norm_bt_val(k: str, v):
+    """Type-normalize one bt value (None -> program default; numerics coerced) so json hashing
+    is stable across int/float/str spellings."""
+    if v is None:
+        v = BT_DEFAULTS.get(k)
+    try:
+        if k in ("cost_bps", "borrow_bps", "band_exit") and v is not None:
+            return float(v)
+        if k == "n_q" and v is not None:
+            return int(v)
+        if k in ("long_short", "sector_balanced"):
+            return bool(v)
+        if k == "cap_subset" and isinstance(v, str):
+            v = v.strip().lower()
+            return v if v in ("large", "mid", "small") else None
+    except (TypeError, ValueError):
+        return BT_DEFAULTS.get(k)
+    return v
 
 
 def canonical_key(design: dict, bt: dict | None = None) -> str:
     """Robust dedup key from the structured design dict + core backtest params (NOT free-text
     prose). Two designs that compute the same signal the same way always collide here, so the
-    'never re-test' guarantee no longer depends on matching prose."""
+    'never re-test' guarantee no longer depends on matching prose. Missing bt values are filled
+    from BT_DEFAULTS (so a scout card with bt={} collides with the runner's merged-default run);
+    the universe/construction axes are appended only when non-default (old hashes preserved)."""
     bt = bt or {}
-    basis = {"design": design or {}, "bt": {k: bt.get(k) for k in _BT_CORE}}
+    core = {k: _norm_bt_val(k, bt.get(k)) for k in _BT_CORE}
+    basis = {"design": design or {}, "bt": core}
+    for k in _BT_AXES:
+        v = _norm_bt_val(k, bt.get(k))
+        if v not in (None, False):
+            basis["bt"][k] = v
     blob = json.dumps(basis, sort_keys=True, ensure_ascii=False)
     return hashlib.sha1(blob.encode()).hexdigest()[:16]
+
+
+def direction_of(bt: dict | None) -> dict:
+    """The normalized search DIRECTION of a bt/params dict. Two ideas are only material
+    duplicates when they share a direction — the same signal in a different universe /
+    cadence / construction is a new, untested cell of the grid."""
+    bt = bt or {}
+    return {k: _norm_bt_val(k, bt.get(k)) for k in _DIRECTION_KEYS}
+
+
+def canonical_map(recs: list[dict] | None = None) -> dict:
+    """canonical key -> record, for every record: the STORED key plus a recomputation from
+    (signal_spec-as-design, params) under the CURRENT normalization — so records written before
+    a key-normalization change still dedup correctly (belt and suspenders)."""
+    recs = recs if recs is not None else load_all()
+    out: dict = {}
+    for r in recs:
+        c = r.get("canonical")
+        if c:
+            out.setdefault(c, r)
+        spec = (r.get("signal_spec") or "").strip()
+        if spec.startswith("{"):
+            try:
+                design = json.loads(spec)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(design, dict) and design:
+                out.setdefault(canonical_key(design, r.get("params") or {}), r)
+    return out
+
+
+def dedup_key_directions(recs: list[dict] | None = None) -> dict:
+    """dedup_key -> list of normalized direction dicts tested under that key. Lets a caller treat
+    a dedup_key hit as a duplicate ONLY when the direction was actually tested (the free-text spec
+    ignores bt, so without this a small-cap variant would collide with the full-universe record)."""
+    recs = recs if recs is not None else load_all()
+    out: dict = {}
+    for r in recs:
+        dk = r.get("dedup_key")
+        if not dk:
+            continue
+        d = direction_of(r.get("params") or {})
+        lst = out.setdefault(dk, [])
+        if d not in lst:
+            lst.append(d)
+    return out
 
 
 def prereg_hash(spec_obj) -> str:
@@ -149,11 +238,83 @@ def _append(rec: dict) -> None:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
+# --------------------------------------------------------------------------- hash chain (F2)
+# Each appended record carries prev_hash + record_hash so the registry is TAMPER-EVIDENT, not
+# merely append-only-by-convention: "never re-test / never lower a gate" are promises about this
+# file, and `verify` proves nobody (model subprocess, dashboard bug, stray script) rewrote it.
+# The first chained record anchors on a hash of ALL pre-existing (legacy) lines, so adopting the
+# chain also seals the historical content — editing any legacy line breaks verification too.
+_CHAIN_EXCLUDE = ("prev_hash", "record_hash")
+
+
+def _record_hash(prev: str, rec: dict) -> str:
+    body = {k: v for k, v in rec.items() if k not in _CHAIN_EXCLUDE}
+    blob = prev + "\n" + json.dumps(body, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def _raw_lines() -> list[str]:
+    if not REGISTRY_PATH.exists():
+        return []
+    return [ln for ln in REGISTRY_PATH.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+def _legacy_anchor(lines: list[str]) -> str:
+    return "legacy:" + hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:32]
+
+
+def _chain_prev() -> str:
+    """Anchor for the NEXT appended record: the last chained record's hash; else a digest of
+    every existing legacy line; else 'genesis' for a brand-new file."""
+    lines = _raw_lines()
+    if not lines:
+        return "genesis"
+    try:
+        last = json.loads(lines[-1])
+        if isinstance(last, dict) and last.get("record_hash"):
+            return last["record_hash"]
+    except json.JSONDecodeError:
+        pass
+    return _legacy_anchor(lines)
+
+
+def verify_chain() -> dict:
+    """Walk the registry hash chain. Returns {ok, chained, legacy, break_at, reason}. Legacy
+    (pre-chain) records are sealed by the first chained record's anchor; a registry with no
+    chained records yet verifies ok with a note."""
+    lines = _raw_lines()
+    recs = []
+    for i, ln in enumerate(lines):
+        try:
+            recs.append(json.loads(ln))
+        except json.JSONDecodeError:
+            return {"ok": False, "chained": 0, "legacy": i, "break_at": i,
+                    "reason": f"unparseable line {i}"}
+    k = next((i for i, r in enumerate(recs) if r.get("record_hash")), None)
+    if k is None:
+        return {"ok": True, "chained": 0, "legacy": len(recs), "break_at": None,
+                "reason": "no chained records yet (chain starts with the next add_record)"}
+    prev = _legacy_anchor(lines[:k]) if k > 0 else "genesis"
+    for i in range(k, len(recs)):
+        r = recs[i]
+        if not r.get("record_hash"):
+            return {"ok": False, "chained": i - k, "legacy": k, "break_at": i,
+                    "reason": f"unchained record at line {i} after chain start"}
+        if r.get("prev_hash") != prev:
+            return {"ok": False, "chained": i - k, "legacy": k, "break_at": i,
+                    "reason": f"prev_hash mismatch at line {i} (registry edited?)"}
+        if _record_hash(prev, r) != r["record_hash"]:
+            return {"ok": False, "chained": i - k, "legacy": k, "break_at": i,
+                    "reason": f"record_hash mismatch at line {i} (record edited?)"}
+        prev = r["record_hash"]
+    return {"ok": True, "chained": len(recs) - k, "legacy": k, "break_at": None, "reason": ""}
+
+
 def make_record(*, idea_id, title, source, family, hypothesis, signal_spec,
                 panel_cols=None, engine="factor_lab", params=None, n_trials_dsr=0,
                 metrics=None, gates=None, classification="", verdict="IN_PROGRESS",
                 notes="", prereg_hash="", report_path="", cycle_id="", tested_at=None,
-                canonical="", provenance="") -> dict:
+                canonical="", provenance="", gates_hash="", panel_hash="") -> dict:
     family = (family or "other").strip().lower()
     if family not in FAMILIES:
         family = "other"
@@ -182,11 +343,13 @@ def make_record(*, idea_id, title, source, family, hypothesis, signal_spec,
         "report_path": report_path,
         "cycle_id": cycle_id,
         "tested_at": tested_at or _today(),
+        "gates_hash": gates_hash,      # gate EPOCH the verdict was judged under (F7/F8)
+        "panel_hash": panel_hash,      # panel data fingerprint it was computed on (F7)
     }
 
 
 def add_record(rec: dict) -> dict:
-    """Validate, fill dedup_key, append. Returns the stored record."""
+    """Validate, fill dedup_key, hash-chain, append. Returns the stored record."""
     rec.setdefault("family", "other")
     rec["family"] = rec["family"].strip().lower()
     if rec["family"] not in FAMILIES:
@@ -199,6 +362,9 @@ def add_record(rec: dict) -> dict:
     rec.setdefault("tested_at", _today())
     for f in FIELDS:
         rec.setdefault(f, "" if f not in ("panel_cols",) else [])
+    prev = _chain_prev()
+    rec["prev_hash"] = prev
+    rec["record_hash"] = _record_hash(prev, rec)
     _append(rec)
     return rec
 
@@ -224,7 +390,10 @@ def check(family: str | None, spec: str | None, text: str | None) -> dict:
             if overlap >= 2 or (overlap >= 1 and overlap == len(toks)):
                 result["fuzzy"].append({"idea_id": r.get("idea_id"), "family": r.get("family"),
                                         "verdict": r.get("verdict"), "overlap": overlap,
-                                        "shared": sorted(shared), "signal_spec": r.get("signal_spec")})
+                                        "shared": sorted(shared), "signal_spec": r.get("signal_spec"),
+                                        # the record's tested direction, so callers can decline a
+                                        # fuzzy REJECT when the new idea explores a different cell
+                                        "direction": direction_of(r.get("params") or {})})
     result["fuzzy"].sort(key=lambda x: -x["overlap"])
     result["fuzzy"] = result["fuzzy"][:12]
     result["already_tested"] = bool(result["exact"])
@@ -285,10 +454,6 @@ def seed() -> int:
             _append(rec)
             existing.add(key)
             n += 1
-    # Your own best prior finding (an internal baseline) can also be seeded here as a
-    # MARGINAL/SURVIVES record via make_record(), so every new cycle dedups against it too.
-    # The specific internal baseline is omitted from this public excerpt — seed your own the
-    # same way the zoo rows are appended above.
     print(f"seeded {n} records into {REGISTRY_PATH}")
     return n
 
@@ -380,6 +545,8 @@ def main(argv=None):
     pk.add_argument("--family", required=True)
     pk.add_argument("--spec", required=True)
 
+    sub.add_parser("verify")          # walk the tamper-evidence hash chain (exit 1 on a break)
+
     a = ap.parse_args(argv)
     if a.cmd == "seed":
         seed()
@@ -400,6 +567,11 @@ def main(argv=None):
         cmd_list(a.verdict, a.family, a.limit, a.provenance)
     elif a.cmd == "dedupkey":
         print(dedup_key(a.family, a.spec))
+    elif a.cmd == "verify":
+        v = verify_chain()
+        print(json.dumps(v, indent=2))
+        if not v["ok"]:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

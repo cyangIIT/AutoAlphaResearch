@@ -41,6 +41,7 @@ import triage_inbox as TRI  # noqa: E402
 import data_unlock_manager as DUM  # noqa: E402
 import claude_runner as CR  # noqa: E402
 import attach_usage as AU   # noqa: E402
+import control as CTRL      # noqa: E402  operator Start/Stop (state/control.json)
 
 PROMPTS = ROOT / "prompts"
 TICK_LOCK = "tick.lock"             # orchestrator-level lock (distinct from run_cycle_tests' harness.lock)
@@ -84,10 +85,16 @@ def _release_tick_lock():
 
 
 # ----------------------------------------------------------------- prompts
+# The card fields forwarded to a validation cycle. `bt` is the SEARCH DIRECTION (universe/
+# cadence/construction) — dropping it silently collapses every test to the default cell, which
+# is exactly what kept the widened grid untested until 2026-07-01.
+_VALIDATION_CARD_KEYS = ("id", "title", "family", "hypothesis", "provenance",
+                         "design", "bt", "universe", "frequency", "required_inputs", "priority")
+
+
 def build_validation_prompt(cards: list[dict], cycle_id: str) -> str:
     tmpl = (PROMPTS / "validation_prompt.md").read_text(encoding="utf-8")
-    slim = [{k: c.get(k) for k in ("id", "title", "family", "hypothesis", "provenance",
-                                   "design", "required_inputs", "priority")} for c in cards]
+    slim = [{k: c.get(k) for k in _VALIDATION_CARD_KEYS} for c in cards]
     return (tmpl.replace("__CYCLE_ID__", cycle_id)
                 .replace("__TEST_NOW_CARDS_JSON__", json.dumps(slim, indent=2, ensure_ascii=False)))
 
@@ -116,22 +123,38 @@ def run_tick(*, ts: str, dry_run: bool = False, mock_path: str | None = None) ->
         "dry_run": dry_run,
         "scout": {"ran": False, "reason": ""}, "triage": {"ran": False},
         "validation": {"ran": False, "reason": ""}, "data_unlock": {"ran": False, "reason": ""},
+        "review": {"ran": False, "reason": ""},
         "total_cost_usd": 0.0, "decisions": {},
     }
+    # Operator Stop switch (dashboard): idle immediately without touching any state, so Start
+    # resumes exactly where the loop left off. Never blocks a dry run (tests must still run).
+    if not dry_run and CTRL.is_paused():
+        rec["paused"] = True
+        rec["scout"]["reason"] = rec["validation"]["reason"] = "harness paused (operator Stop)"
+        _write_tick(rec)
+        return rec
     if not _acquire_tick_lock():
         rec["skipped"] = "another tick is running (tick.lock held)"
         _write_tick(rec)
         return rec
     try:
+        _stage_integrity(rec)                 # tamper-evidence snapshot (F2); warn-and-continue
+        if rec.get("skipped"):                # ALPHA_INTEGRITY_STRICT halt
+            _write_tick(rec)
+            return rec
         _stage_scout(rec, dry_run, mock_path)
-        test_now, data_unlock_cards = _stage_triage(rec)
+        tri_res = _stage_triage(rec)
+        test_now = tri_res["test_now_cards"]
+        data_unlock_cards = tri_res["data_unlock_cards"]
         _stage_data_unlock(rec, data_unlock_cards, du_model, du_timeout, du_every, dry_run, mock_path)
         _stage_validation(rec, test_now, cycle_model, val_timeout, dry_run, mock_path)
+        _prune_inbox_stage(rec, tri_res, test_now, data_unlock_cards)
+        _stage_program_review(rec, dry_run, mock_path)
     finally:
         _release_tick_lock()
 
     rec["total_cost_usd"] = round(sum(
-        (rec[s].get("cost_usd") or 0.0) for s in ("scout", "validation", "data_unlock")), 6)
+        (rec[s].get("cost_usd") or 0.0) for s in ("scout", "validation", "data_unlock", "review")), 6)
     # refresh the program index (activity + spend-by-stage panels). Skip in dry-run so the
     # production reports/index.html is never touched by a mocked tick.
     if not dry_run:
@@ -144,9 +167,97 @@ def run_tick(*, ts: str, dry_run: bool = False, mock_path: str | None = None) ->
     return rec
 
 
+def _scout_backoff(now: float | None = None) -> tuple[bool, str]:
+    """Deterministic scout back-off: after K consecutive scouts that created NOTHING (no_novel /
+    error / all-duplicates), require a growing gap between scout calls instead of burning the same
+    web searches every tick — news and preprints do not change every 30 minutes. The gap doubles
+    every K consecutive dry scouts (0.5h -> 1h -> 2h -> ...) and is capped, so even a long dry
+    spell still scouts a few times a day. Any scout that CREATES a card resets the counter.
+    Returns (due, reason_if_not). Disable with ALPHA_SCOUT_BACKOFF_DISABLE=1."""
+    if os.environ.get("ALPHA_SCOUT_BACKOFF_DISABLE"):
+        return True, ""
+    log = _state_dir() / "scout_log.jsonl"
+    if not log.exists():
+        return True, ""
+    entries = []
+    for ln in log.read_text(encoding="utf-8").splitlines()[-200:]:
+        ln = ln.strip()
+        if ln:
+            try:
+                entries.append(json.loads(ln))
+            except json.JSONDecodeError:
+                pass
+    if not entries:
+        return True, ""
+    dry = 0
+    for e in reversed(entries):
+        if (e.get("ideas_created") or 0) > 0:
+            break
+        dry += 1
+    every = max(int(os.environ.get("ALPHA_SCOUT_BACKOFF_EVERY", "4")), 1)
+    if dry < every:
+        return True, ""
+    cap_h = float(os.environ.get("ALPHA_SCOUT_BACKOFF_MAX_HOURS", "6"))
+    gap_h = min(0.5 * (2 ** (dry // every)), cap_h)
+    try:
+        last = _dt.datetime.fromisoformat(str(entries[-1].get("started_at"))).timestamp()
+    except (TypeError, ValueError):
+        return True, ""
+    since_h = ((now if now is not None else time.time()) - last) / 3600.0
+    if since_h >= gap_h:
+        return True, ""
+    return False, (f"backoff: {dry} consecutive scouts created nothing; next scout in "
+                   f"{gap_h - since_h:.1f}h (gap {gap_h:g}h; triage/unlock/validation still ran)")
+
+
+def _stage_integrity(rec):
+    """F2: one cheap tamper-evidence snapshot per tick (git seal + factor_lab code manifest +
+    registry hash chain). Default posture is warn-and-continue — a broken seal must never
+    silently halt research; ALPHA_INTEGRITY_STRICT=1 makes a drifted tick refuse to run."""
+    try:
+        import integrity as INTEG
+        res = INTEG.check_all()
+        rec["integrity"] = res
+        if not res["ok"]:
+            rec["decisions"]["integrity"] = "DRIFT: " + "; ".join(res["problems"])
+            if os.environ.get("ALPHA_INTEGRITY_STRICT"):
+                rec["skipped"] = "integrity drift (ALPHA_INTEGRITY_STRICT)"
+    except Exception as e:              # the alarm itself must never break the tick
+        rec["integrity"] = {"ok": None, "error": repr(e)}
+
+
+def _stage_program_review(rec, dry_run, mock_path):
+    """F5c: the scheduled research-lead review — frontier tier, rare, deterministic triggers.
+    Its proposals re-enter the pipeline as inbox cards; it never touches state directly."""
+    if _disabled("REVIEW"):
+        rec["review"] = {"ran": False, "reason": "ALPHA_REVIEW_DISABLE"}
+        return
+    try:
+        import program_review as PRV
+        due, why = PRV.is_due()
+        if not due:
+            rec["review"] = {"ran": False, "reason": why}
+            return
+        r = PRV.run_review(mock_path=mock_path, dry=dry_run, due_reason=why)
+        rec["review"] = {"ran": True, "reason": why, "ok": r.get("ok"),
+                         "model": r.get("model"), "mocked": r.get("mocked"),
+                         "cost_usd": r.get("cost_usd", 0.0),
+                         "cards_emitted": r.get("cards_emitted", 0),
+                         "memo": r.get("memo_path"), "error": r.get("error")}
+        if r.get("cards_emitted"):
+            rec["decisions"]["review"] = (f"research-lead review emitted "
+                                          f"{r['cards_emitted']} direction card(s)")
+    except Exception as e:              # review is enrichment; never fail the tick over it
+        rec["review"] = {"ran": False, "reason": f"review stage error: {e!r}"}
+
+
 def _stage_scout(rec, dry_run, mock_path):
     if _disabled("SCOUT"):
         rec["scout"] = {"ran": False, "reason": "ALPHA_SCOUT_DISABLE"}
+        return
+    due, why = _scout_backoff()
+    if not due:
+        rec["scout"] = {"ran": False, "reason": why}
         return
     s = run_scout.run(mock_path=mock_path)
     s.pop("_new_cards", None)
@@ -155,7 +266,8 @@ def _stage_scout(rec, dry_run, mock_path):
                     "sources_searched": s["sources_searched"], "scout_turns": s.get("scout_turns"),
                     "ideas_created": s["ideas_created"], "dupes_rejected": s["dupes_rejected"],
                     "candidates_returned": s["candidates_returned"], "error": s.get("error")}
-    if s["status"] != "error":
+    # an errored call can still have spent tokens — always ledger a nonzero cost
+    if s["status"] != "error" or (s["cost_usd"] or 0) > 0:
         AU.log_cost({"total_cost_usd": s["cost_usd"]}, "scout")
 
 
@@ -167,7 +279,27 @@ def _stage_triage(rec):
     rec["decisions"]["triage"] = (f"TEST_NOW={c['TEST_NOW']} DATA_UNLOCK={c['DATA_UNLOCK']} "
                                   f"WATCHLIST={c['WATCHLIST']} dup={c['REJECT_DUPLICATE']} "
                                   f"untestable={c['REJECT_UNTESTABLE']}")
-    return res["test_now_cards"], res["data_unlock_cards"]
+    return res
+
+
+def _prune_inbox_stage(rec, tri_res, test_now, data_unlock_cards):
+    """Inbox hygiene: archive terminally-decided cards so they are not re-triaged forever.
+    REJECT_* always; DATA_UNLOCK after the deterministic backlog ingest (which always runs);
+    TEST_NOW only once durably handed off (enqueued for the async worker, or inline cycle ok)."""
+    extra = {c["id"] for c in data_unlock_cards}
+    v = rec.get("validation", {})
+    if v.get("async"):
+        extra |= set(v.get("picked_ids") or ())          # only the cards actually handed to the queue
+    elif v.get("ok"):
+        extra |= set(v.get("candidate_ids") or ())       # inline path: the cards the cycle tested
+    try:
+        pr = TRI.prune_inbox(tri_res, extra_ids=extra)
+    except Exception as e:            # hygiene must never fail a tick
+        rec["inbox"] = {"error": repr(e)}
+        return
+    rec["inbox"] = pr
+    if pr.get("archived"):
+        rec["decisions"]["inbox"] = f"archived {pr['archived']} decided card(s); {pr['kept']} kept"
 
 
 def _stage_data_unlock(rec, data_unlock_cards, model, timeout, every_hours, dry_run, mock_path):
@@ -208,6 +340,36 @@ def _stage_data_unlock(rec, data_unlock_cards, model, timeout, every_hours, dry_
     rec["data_unlock"] = info
 
 
+def _pick_diverse(cards: list[dict], cap: int) -> list[dict]:
+    """Bounded, diversity-aware selection of TEST_NOW cards: by priority, preferring DISTINCT
+    (family x direction) so one tick never floods the queue with near-identical theme variants.
+    This is a BUDGET/scheduling control, not a statistical gate: the rest stay in the inbox and
+    drip through later ticks — and after one representative reaches a terminal verdict, the
+    direction-aware fuzzy dedup retires its clones. Keeps each cycle's design set small (the
+    program rule) and stops a backlog burst from stacking the family DSR count in one day."""
+    import registry as REGL
+    # effective (deterministic-clamped) priority first; the model's own number only tiebreaks
+    ranked = sorted(cards, key=lambda c: (-int(c.get("priority", 0) or 0),
+                                          -int(c.get("priority_model", 0) or 0)))
+    out, seen = [], set()
+    for c in ranked:
+        key = (c.get("family"),
+               json.dumps(REGL.direction_of(c.get("bt") if isinstance(c.get("bt"), dict) else {}),
+                          sort_keys=True))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(c)
+        if len(out) >= cap:
+            return out
+    for c in ranked:
+        if c not in out:
+            out.append(c)
+            if len(out) >= cap:
+                break
+    return out[:cap]
+
+
 def _stage_validation(rec, test_now, model, timeout, dry_run, mock_path):
     if _disabled("VALIDATION"):
         rec["validation"] = {"ran": False, "reason": "ALPHA_VALIDATION_DISABLE"}
@@ -215,19 +377,24 @@ def _stage_validation(rec, test_now, model, timeout, dry_run, mock_path):
     if not test_now:
         rec["validation"] = {"ran": False, "reason": "no TEST_NOW candidate (validation correctly skipped)"}
         return
+    cap = max(int(os.environ.get("ALPHA_VALIDATION_MAX_ENQUEUE", "2")), 1)
+    picked = _pick_diverse(test_now, cap)
     # ASYNC mode (production default): never run the heavy validation cycle inside the fast scout
     # tick — enqueue the candidates for the decoupled research_worker so scouting stays on cadence.
     if os.environ.get("ALPHA_VALIDATION_ASYNC"):
         import research_queue as RQ
-        added = RQ.enqueue_cards(test_now, source="triage_test_now")
+        added = RQ.enqueue_cards(picked, source="triage_test_now")
         rec["validation"] = {
             "ran": False, "async": True,
-            "reason": (f"enqueued {len(added)} candidate(s) for the async research worker"
+            "reason": (f"enqueued {len(added)} of {len(test_now)} candidate(s) for the async "
+                       f"research worker (cap {cap}/tick, diversity-ranked)"
                        if added else "candidate(s) already in the research queue"),
             "enqueued": added, "n_candidates": len(test_now),
-            "candidate_ids": [c["id"] for c in test_now],
+            "picked_ids": [c["id"] for c in picked],
+            "candidate_ids": [c["id"] for c in test_now][:40],
         }
         return
+    test_now = picked
     cycle_id = _utc_cycle_id()
     prompt = build_validation_prompt(test_now, cycle_id)
     r = CR.run_claude(prompt, model=model, stage="validation", timeout_s=timeout, mock_path=mock_path)
@@ -258,7 +425,11 @@ def main(argv=None):
     a = ap.parse_args(argv)
     rec = run_tick(ts=a.ts, dry_run=a.dry_run, mock_path=a.mock)
     sc, tr, va, du = rec["scout"], rec.get("triage", {}), rec["validation"], rec["data_unlock"]
+    rv, ig = rec.get("review", {}), rec.get("integrity", {})
     print(f"\n=== tick {rec['tick_id']} {'(DRY-RUN)' if a.dry_run else ''} ===")
+    if ig:
+        print(f"  Integrity  : ok={ig.get('ok')}" +
+              (f"  PROBLEMS: {'; '.join(ig.get('problems') or [])}" if ig.get("problems") else ""))
     print(f"  Scout      : ran={sc.get('ran')} status={sc.get('status','-')} "
           f"created={sc.get('ideas_created','-')} cost=${sc.get('cost_usd',0)}")
     print(f"  Triage     : {rec['decisions'].get('triage','-')}")
@@ -266,6 +437,8 @@ def main(argv=None):
           f"reason={du.get('reason','-')} cost=${du.get('cost_usd',0)}")
     print(f"  Validation : ran={va.get('ran')} reason={va.get('reason','-')} "
           f"cycle={va.get('cycle_id','-')} cost=${va.get('cost_usd',0)}")
+    print(f"  Review     : ran={rv.get('ran')} reason={rv.get('reason','-')} "
+          f"cards={rv.get('cards_emitted','-')} cost=${rv.get('cost_usd',0)}")
     print(f"  TOTAL COST : ${rec['total_cost_usd']}")
 
 

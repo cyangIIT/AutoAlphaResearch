@@ -1,28 +1,36 @@
 #!/usr/bin/env python3
 """Central, safety-enforcing wrapper around the headless `claude` CLI.
 
-EVERY model stage in the harness (Scout / Validation / Data-Unlock planning) goes through
-`run_claude`, so the research-only safeguards and model tiering are enforced in exactly ONE
-place and cannot drift per-stage:
+EVERY model stage in the harness goes through `run_claude`, so the research-only safeguards,
+model tiering, TOOL policy, and BUDGET are enforced in exactly ONE place and cannot drift
+per-stage (2026-07-05 architecture review, F1/F6):
 
   * The Alpaca ORDER tools are ALWAYS in --disallowed-tools (belt to the prompt's suspenders
     and the MCP server being paper-hardcoded). This harness never trades.
-  * --permission-mode bypassPermissions + --add-dir <workdir> (headless, no prompts).
-  * The model is a REQUIRED argument — there is no implicit default, and nothing here ever
-    selects Opus. Opus is only ever reached as a survivor-verification SUBAGENT spawned from
-    inside a validation cycle, never by this wrapper. (Spec: no stage self-escalates to Opus.)
+  * STAGE_POLICY additionally strips WRITE-capable tools (Write/Edit/Bash/...) and, where the
+    stage doesn't need them, network/subagent tools — an assistant-tier model must never be
+    ABLE to edit the judge's code, the registry, or a result file, whatever its prompt says.
+    The doctrine's "no LLM overrides Python" is structural here, not behavioral.
+  * STAGE_POLICY also pins the allowed MODEL TIERS per stage: assistant stages (scout /
+    data_unlock / digest / translate) can never self-escalate to Opus; the frontier stages
+    (refute / review) are the only place Opus is permitted. The model remains a REQUIRED arg.
+  * A daily USD budget circuit breaker (read from the stage-attributed cost_log) refuses the
+    call once today's spend crosses the cap — budgets are part of the constitution, enforced
+    in the gateway rather than hoped for in .bat comments.
   * A hard wall-clock timeout bounds runtime (the Scout's main budget lever).
 
 Mock mode (for tests + dry-runs — NEVER spends tokens): if `mock_path` is given, or the env
 var ALPHA_MOCK_CLAUDE points at a directory, the wrapper reads a canned result envelope from
 `<dir>/<stage>.json` instead of launching the CLI. A mocked result is tagged `mocked: true`
 and its cost is whatever the canned envelope says (use 0 in fixtures so no fake spend lands in
-production logs).
+production logs). Mocked calls bypass the budget breaker (they are free) but NOT the model-tier
+check, so a mis-tiered caller fails loudly in tests too.
 
 This module does not write any files; callers own persistence.
 """
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import re
@@ -31,10 +39,103 @@ import sys
 import time
 from pathlib import Path
 
+_ROOT = Path(__file__).resolve().parent.parent
+
 # The three brokerage order/cancel tools — disallowed on every single call, no exceptions.
 ORDER_TOOLS = ("mcp__alpaca-paper__alpaca_place_order",
                "mcp__alpaca-paper__alpaca_cancel_order",
                "mcp__alpaca-paper__alpaca_cancel_all_orders")
+
+# Tools that can MUTATE the workspace (Bash/PowerShell can write via redirection — they count).
+WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell")
+# Subagent spawners: a stage that may not write must also not delegate to something that can.
+AGENT_TOOLS = ("Task", "Agent")
+NET_TOOLS = ("WebSearch", "WebFetch")
+
+# Per-stage policy: which tools are stripped ON TOP of ORDER_TOOLS, and which model tiers the
+# stage may use (substring match, so both "sonnet" and a full model id pass). Read-only tools
+# (Read/Grep/Glob) stay available everywhere — the refuter must be able to read the report it
+# is attacking. "validation" is the legacy model-wrapped cycle: it genuinely writes prereg and
+# narrative files, so it keeps write tools; it is retired-by-default in research_worker (F6).
+STAGE_POLICY = {
+    "scout":       {"disallow": WRITE_TOOLS + AGENT_TOOLS, "models": ("sonnet", "haiku")},
+    "data_unlock": {"disallow": WRITE_TOOLS + AGENT_TOOLS, "models": ("sonnet", "haiku")},
+    "validation":  {"disallow": (), "models": ("sonnet", "haiku")},
+    "refute":      {"disallow": WRITE_TOOLS + AGENT_TOOLS + NET_TOOLS, "models": ("opus", "sonnet")},
+    "review":      {"disallow": WRITE_TOOLS + AGENT_TOOLS, "models": ("opus", "sonnet")},
+    "digest":      {"disallow": WRITE_TOOLS + AGENT_TOOLS + NET_TOOLS, "models": ("haiku", "sonnet")},
+    "translate":   {"disallow": WRITE_TOOLS + AGENT_TOOLS + NET_TOOLS, "models": ("sonnet", "haiku")},
+}
+# Unknown/future stages: strictest tool set, any model (fail-safe on capability, loud on cost).
+_DEFAULT_POLICY = {"disallow": WRITE_TOOLS + AGENT_TOOLS + NET_TOOLS, "models": None}
+
+
+def stage_policy(stage: str) -> dict:
+    return STAGE_POLICY.get(stage, _DEFAULT_POLICY)
+
+
+def _model_allowed(model: str, allowed) -> bool:
+    if not allowed:
+        return True
+    m = (model or "").lower()
+    return any(tier in m for tier in allowed)
+
+
+# ------------------------------------------------------------------ budget circuit breaker
+def _budget_cap(stage: str) -> tuple[float | None, float | None]:
+    """(per-stage daily cap, total daily cap) in USD. None = disabled. Total defaults to $50 —
+    a generous safety net (normal program spend is well under it); <=0 disables a cap."""
+    def _read(name: str, default: str | None):
+        raw = os.environ.get(name, default)
+        if raw is None:
+            return None
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return v if v > 0 else None
+    return (_read(f"ALPHA_BUDGET_USD_DAILY_{stage.upper()}", None),
+            _read("ALPHA_BUDGET_USD_DAILY", "50"))
+
+
+def _spent_today(stage: str) -> tuple[float, float]:
+    """(today's spend for this stage, today's total spend) from the stage-attributed cost log."""
+    log = Path(os.environ.get("ALPHA_STATE_DIR", str(_ROOT / "state"))) / "cost_log.jsonl"
+    if not log.exists():
+        return 0.0, 0.0
+    today = _dt.date.today().isoformat()
+    st_sum = tot = 0.0
+    for ln in log.read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            rec = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if not str(rec.get("captured_at", "")).startswith(today):
+            continue
+        c = rec.get("total_cost_usd")
+        if not isinstance(c, (int, float)):
+            continue
+        tot += c
+        if rec.get("stage") == stage:
+            st_sum += c
+    return st_sum, tot
+
+
+def _budget_block_reason(stage: str) -> str | None:
+    stage_cap, total_cap = _budget_cap(stage)
+    if stage_cap is None and total_cap is None:
+        return None
+    spent_stage, spent_total = _spent_today(stage)
+    if stage_cap is not None and spent_stage >= stage_cap:
+        return (f"daily budget exhausted for stage '{stage}': ${spent_stage:.2f} >= "
+                f"${stage_cap:.2f} (ALPHA_BUDGET_USD_DAILY_{stage.upper()})")
+    if total_cap is not None and spent_total >= total_cap:
+        return (f"daily TOTAL budget exhausted: ${spent_total:.2f} >= ${total_cap:.2f} "
+                f"(ALPHA_BUDGET_USD_DAILY)")
+    return None
 
 _NUM_KEYS = ("total_cost_usd", "input_tokens", "output_tokens", "cache_read_input_tokens",
              "cache_creation_input_tokens", "duration_ms", "num_turns")
@@ -182,6 +283,15 @@ def run_claude(prompt: str, *, model: str, stage: str, timeout_s: int = 1800,
     Never raises for an ordinary CLI failure/timeout — it returns ok=False with `error`."""
     workdir = workdir or os.environ.get("ALPHA_WORKDIR") or str(Path.cwd())
     t0 = time.time()
+    policy = stage_policy(stage)
+
+    # MODEL-TIER policy first (applies to mocks too, so a mis-tiered caller fails in tests):
+    # assistant stages can never self-escalate to a frontier tier.
+    if not _model_allowed(model, policy.get("models")):
+        return {"ok": False, "mocked": False, "model": model, "stage": stage, "cost_usd": 0.0,
+                "tokens": {}, "duration_s": round(time.time() - t0, 2), "result_text": "",
+                "envelope": {}, "error": (f"model '{model}' not allowed for stage '{stage}' "
+                                          f"(policy: {'/'.join(policy['models'])})")}
 
     mock = _mock_envelope(stage, mock_path)
     if mock is not None:
@@ -198,11 +308,19 @@ def run_claude(prompt: str, *, model: str, stage: str, timeout_s: int = 1800,
                 "tokens": {}, "duration_s": round(time.time() - t0, 2), "result_text": "",
                 "envelope": {}, "error": f"ALPHA_REQUIRE_MOCK set but no mock fixture for stage '{stage}'"}
 
+    # BUDGET circuit breaker: only real (token-spending) calls count against the daily caps.
+    block = _budget_block_reason(stage)
+    if block:
+        return {"ok": False, "mocked": False, "model": model, "stage": stage, "cost_usd": 0.0,
+                "tokens": {}, "duration_s": round(time.time() - t0, 2), "result_text": "",
+                "envelope": {}, "error": f"budget breaker: {block}"}
+
     # --disallowed-tools is variadic, so it MUST come last (mirrors the proven run_harness.bat).
+    # ORDER_TOOLS always; the stage policy strips write/agent/net capability on top (F1).
     args = ["cmd", "/c", "claude", "-p", "--model", model, "--output-format", "json",
             "--permission-mode", "bypassPermissions", "--add-dir", workdir]
     args += list(extra_args or [])
-    args += ["--disallowed-tools", *ORDER_TOOLS]
+    args += ["--disallowed-tools", *ORDER_TOOLS, *policy.get("disallow", ())]
 
     try:
         proc = subprocess.run(args, input=prompt, capture_output=True, text=True,

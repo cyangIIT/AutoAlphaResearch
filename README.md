@@ -112,9 +112,14 @@ The audit is deliberately hostile to its own findings:
 - **A rising Deflated-Sharpe bar.** The multiple-testing deflation uses the **cumulative** trial
   count, so every trial you take makes the next "discovery" more likely to be luck. The bar
   rises as the program runs. It is never reset or lowered.
-- **Adversarial refutation.** Any survivor is handed to a separate agent *instructed to refute it
-  by default* (leakage, regime/sector dependence, rentable factor beta, cost realism).
-- **Never re-test a logged idea.** Every verdict is recorded so the search never loops.
+- **Adversarial refutation, from more than one angle.** Any survivor is handed to a panel of
+  separate reviews — leakage, rentable factor beta, real-world cost/capacity — each *instructed
+  to refute it by default*. Promotion needs all of them to independently disagree.
+- **Never re-test a logged idea.** Every verdict is recorded, hash-chained, so the search never
+  loops and the ledger itself can't be quietly rewritten after the fact.
+- **The bars are frozen and fingerprinted, not just written down.** Every statistical threshold
+  lives in one hashed manifest; the hash is stamped onto every result. Loosening a bar without
+  saying so is a failing test, not a quiet edit.
 
 Rules that never bend: never lower a gate to manufacture a pass; a documented **NO_PASS is the
 normal, valuable outcome**; **no backtest ever approves capital.**
@@ -146,16 +151,21 @@ docs/
   process_flow.html / .mmd    ← the loop diagram
 engine/
   README.md                   ← which files run standalone vs. are reference-only
-  registry.py                 ← tested-ideas registry: dedup + the "never re-test" guarantee
-  card_schema.py              ← the normalized idea-card contract shared across tracks
-  triage_inbox.py             ← Track B: deterministic, $0, zero-model idea triage
-  claude_runner.py            ← the single safety-enforcing model-call wrapper (never trades)
-  orchestrate_tick.py         ← the one-tick orchestrator (the three-track entry point)
+  registry.py                 ← tested-ideas registry: dedup + a tamper-evident hash chain
+  card_schema.py              ← the idea-card contract + the one-way cost-parameter clamp
+  triage_inbox.py             ← Track B: deterministic, $0, zero-model triage + priority scoring
+  claude_runner.py            ← the safety wrapper: per-stage tools/model-tier/budget + no trading
+  orchestrate_tick.py         ← the one-tick orchestrator (the track entry point)
   run_cycle_tests.py          ← Track D: frozen prereg → backtest → audit battery → verdict
+  parallel_research.py        ← the batch drain + the adversarial-refutation panel
+  program_review.py           ← Track E: the periodic, frontier-tier research-lead review
+  gates.py                    ← the frozen, hashed manifest of every statistical gate
+  integrity.py                ← runtime tamper-evidence (code seal + registry chain)
   attach_usage.py             ← per-stage cost/token accounting (spend-by-stage observability)
 prompts/
   scout_prompt.md             ← the idea-sourcing brief (Track A)
   validation_prompt.md        ← the validation-cycle brief (Track D)
+  program_review_prompt.md    ← the research-lead brief (Track E)
 reports/
   CYCLE_2026-06-27/           ← ONE example cycle report (see below)
 ```
@@ -193,6 +203,15 @@ python engine/registry.py check --text "value quality profitability"
 
 # Classify an inbox of idea cards into test-now / needs-data / watchlist / reject
 python engine/triage_inbox.py
+
+# The frozen gate manifest + its content hash
+python engine/gates.py
+
+# Is this checkout's tracked code unmodified, and is the registry chain intact?
+python engine/integrity.py
+
+# The research-lead's dossier — program coverage, without calling any model
+python engine/program_review.py --dossier
 ```
 
 See [`engine/README.md`](engine/README.md) for which files run standalone and which are

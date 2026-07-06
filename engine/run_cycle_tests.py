@@ -42,6 +42,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -51,18 +52,72 @@ import combo_signals as CS          # noqa: E402  (also wires factor_lab onto sy
 import registry as REG              # noqa: E402
 import enhancements as ENH          # noqa: E402  IS/OOS, factor attribution, BH-FDR
 import zoo                          # noqa: E402  factor_lab/goals/zoo.py
+import stats as S                   # noqa: E402  factor_lab/src/stats.py (DSR/PSR)
 from evaluate import evaluate_design  # noqa: E402  factor_lab/src/evaluate.py
 from backtest import run_backtest     # noqa: E402
 
-REPORTS = ROOT / "reports"
-STATE = ROOT / "state"
+REPORTS = Path(os.environ.get("ALPHA_REPORTS_DIR", str(ROOT / "reports")))
+STATE = Path(os.environ.get("ALPHA_STATE_DIR", str(ROOT / "state")))
 LOCK = STATE / "harness.lock"
 LOCK_STALE_SEC = 6 * 3600            # a lock older than this is presumed dead
-DEFAULT_BT = {"n_q": 10, "schedule": "M", "cost_bps": 25.0, "borrow_bps": 50.0,
-              "band_exit": 0.30, "long_short": True,
-              # search-space axes the harness may vary per design (defaults keep prior behavior):
-              "cap_subset": None,          # None=full | "large" | "mid" | "small" (universe axis)
-              "sector_balanced": False}    # True = sector-neutral leg construction
+# The canonical axis defaults live in registry.BT_DEFAULTS (single source of truth: the dedup
+# canonical key normalizes against the SAME values, so a card that omits a default and the
+# runner's merged bt hash identically).
+DEFAULT_BT = dict(REG.BT_DEFAULTS)   # cap_subset None=full universe; sector_balanced False
+
+# Honest-cost floors (2026-07-01; extended to ALL universes 2026-07-05, review F4). A design may
+# always RAISE its costs; it may NOT undercut the universe floor — the HSS post-mortem's biggest
+# single artifact was underestimated execution cost (~+9 Sharpe). The full/large floors equal the
+# program defaults, so only an explicit model-authored undercut ever trips them. Floors only ever
+# increase cost/borrow, so they tighten, never loosen, the gates; every application is disclosed
+# in params + metrics. Values live in gates.py (the frozen manifest); this is a shaped view.
+import gates as GATES_M              # noqa: E402
+COST_FLOORS = GATES_M.cost_floors()
+
+
+def _safe_filename(design_id: str) -> str:
+    """Sanitize a design id for use as a filename component. Design ids commonly contain
+    ':' (family:variant convention) which Windows NTFS parses as an Alternate-Data-Stream
+    separator -- e.g. 'value:annual_blend' silently truncates to a zero-byte file named
+    'value' with the JSON landing in a hidden ADS. Hit twice (T043406, T050406) before this
+    fix. Only affects the on-disk filename; the design id itself is unchanged everywhere else
+    (registry records, printed logs, report tables)."""
+    return "".join(c if c not in ':<>"|?*\\/' else "_" for c in design_id)
+
+
+def _env_stamp(panel_fp: dict | None = None) -> dict:
+    """Reproducibility stamp for a result file (2026-07-05 review, F7): the gate epoch, the
+    permutation-null seed, library versions, and (when available) the panel data fingerprint.
+    'Deterministic' is only meaningful relative to (code, data, gates) — this pins the three."""
+    try:
+        import evaluate as _EV
+        seed = int(getattr(_EV, "NULL_SEED", 7))
+    except Exception:
+        seed = 7
+    stamp = {"gates_version": GATES_M.GATES_VERSION, "gates_hash": GATES_M.gates_hash(),
+             "null_seed": seed,
+             "versions": {"python": sys.version.split()[0],
+                          "numpy": np.__version__, "pandas": pd.__version__}}
+    if panel_fp:
+        stamp["panel"] = panel_fp
+    return stamp
+
+
+def apply_cost_floors(bt: dict) -> tuple[dict, list[str]]:
+    """Enforce per-universe minimum cost/borrow. Returns (bt, disclosure notes)."""
+    cap = (bt.get("cap_subset") or "").lower() if bt.get("cap_subset") else ""
+    floors = COST_FLOORS.get(cap)
+    notes = []
+    if floors:
+        for k, floor in floors.items():
+            try:
+                cur = float(bt.get(k) if bt.get(k) is not None else 0.0)
+            except (TypeError, ValueError):
+                cur = 0.0
+            if cur < floor:
+                bt[k] = floor
+                notes.append(f"{k} floored {cur:g}->{floor:g} bps (cap_subset={cap})")
+    return bt, notes
 
 
 # --------------------------------------------------------------------------- concurrency lock
@@ -95,9 +150,16 @@ def release_lock():
 def _verdict(ev: dict) -> tuple[str, str]:
     """Map the evaluate_design output to (verdict, classification) for the registry.
     PASS requires BOTH the L/S net book (class A) AND the holdable long-only book to pass.
-    MARGINAL = some real edge but not robust. NO_PASS = archive."""
+    MARGINAL = some real edge but not robust. NO_PASS = archive.
+    Regime-gated designs additionally require the FULL-PERIOD harvest view (flat outside the
+    regime, entry/exit costs charged) to be net-positive — a conditional edge that cannot be
+    harvested across the whole calendar is not a find."""
+    gate = ev.get("regime_gate") or {}
+    full = (gate.get("full_period") or {})
     cls = ev.get("classification", "C")
     lo_find = bool(ev.get("long_only_find", False))
+    if gate and float(full.get("net_sharpe", 0.0)) <= 0.0:
+        return "NO_PASS", "C"
     if cls == "A" and lo_find:
         return "PASS", "A"
     if cls in ("A", "B") or lo_find:
@@ -105,23 +167,249 @@ def _verdict(ev: dict) -> tuple[str, str]:
     return "NO_PASS", "C"
 
 
+# ------------------------------------------------------------------ regime gate
+GATE_KINDS = ("bear", "highvol", "trend", "chop")
+# fewer active formation months than this -> no honest inference (frozen in gates.py)
+MIN_GATE_MONTHS = int(GATES_M.GATES["regime_min_active_months"])
+
+
+
+def apply_regime_gate(res: dict, active_dates: set, known_dates: list, bt: dict) -> tuple[dict, dict]:
+    """Post-process an ACTIVE-MONTHS-ONLY backtest result into an honestly-costed conditional
+    book + a full-period harvest view. Deterministic and side-effect free.
+
+    The statistical gates run on the ACTIVE months (evaluate_design gets the active-only panel,
+    so its permutation null is built on the same months — a valid conditional test, legitimate
+    ONLY because the regime is part of the frozen prereg). This helper:
+      * charges episode ENTRY cost top-ups (the backtest charged formation turnover vs the
+        stale pre-gap book; a gated book actually enters from cash = full-book turnover), and
+      * charges episode EXIT cost (full liquidation when the regime switches off — the
+        backtest never charges this), both directly against ls_net / lo_active;
+      * builds the FULL-PERIOD net series: the costed active months plus 0.0 for every
+        known-regime flat month (cash earns 0 excess) — Sharpe here is the number the client
+        would actually live with; t-stats are ~invariant to zero-padding, so the conditional
+        gates and this view disagree only through the entry/exit cost drag.
+    LO top-ups approximate the long book as half the L/S turnover (exact for symmetric books);
+    the approximation only ever OVER-charges a gated LO book, never flatters it."""
+    full_turn = 2.0 if bt.get("long_short", True) else 1.0
+    cbps = float(bt.get("cost_bps", 25.0)) / 1e4
+    dates = list(res["dates"])
+    pos_in_known = {d: i for i, d in enumerate(known_dates)}
+    ls_net = res["ls_net"].astype(float).copy()
+    lo_act = res["lo_active"].astype(float).copy()
+    turnover = res["turnover"]
+
+    n_episodes = 0
+    for i, t in enumerate(dates):
+        k = pos_in_known[t]
+        # entry: this month was NOT preceded by a traded month on the immediately prior
+        # calendar month-end -> the gated book enters from cash; top up to a full build
+        entered_from_cash = (i == 0) or (pos_in_known[dates[i - 1]] != k - 1)
+        if entered_from_cash:
+            n_episodes += 1
+            extra = max(0.0, full_turn - float(turnover[i]))
+            ls_net[i] -= extra * cbps
+            lo_extra = max(0.0, 1.0 - float(turnover[i]) * (0.5 if full_turn == 2.0 else 1.0))
+            lo_act[i] -= lo_extra * cbps
+        # exit: the next traded month is not the immediately next calendar month-end -> the
+        # book is liquidated to cash. No charge at sample end (a live book would keep running).
+        at_sample_end = (k + 1 >= len(known_dates))
+        exits_to_cash = (not at_sample_end) and (
+            (i + 1 >= len(dates)) or (pos_in_known[dates[i + 1]] != k + 1))
+        if exits_to_cash:
+            ls_net[i] -= full_turn * cbps
+            lo_act[i] -= 1.0 * cbps
+    res = dict(res)
+    res["ls_net"] = ls_net
+    res["lo_active"] = lo_act
+
+    # full-period harvest series: costed active months + 0.0 on known flat months
+    start = dates[0]
+    window = [d for d in known_dates if d >= start]
+    full = pd.Series(0.0, index=pd.DatetimeIndex(window))
+    full.loc[pd.DatetimeIndex(dates)] = ls_net
+    lo_full = pd.Series(0.0, index=pd.DatetimeIndex(window))
+    lo_full.loc[pd.DatetimeIndex(dates)] = lo_act
+    info = {
+        "n_active_months": len(dates),
+        "n_known_months": len(window),
+        "activity_share": round(len(dates) / max(len(window), 1), 3),
+        "n_episodes": n_episodes,
+        "entry_exit_costing": f"entry top-up to {full_turn:.0f}x one-way turnover + full "
+                              f"liquidation on exit, at {bt.get('cost_bps')}bps (conservative; "
+                              f"LO approximated as half the L/S turnover)",
+        "full_period": {
+            "net_sharpe": round(S.sharpe(full.values), 3),
+            "newey_west_t": round(S.newey_west_t(full.values), 2),
+            "ann_ret": round(S.ann_return(full.values), 4),
+            "lo_active_sharpe": round(S.sharpe(lo_full.values), 3),
+        },
+    }
+    return res, info
+
+
 def run_design(fac, d: dict, n_trials: int, n_perm: int):
     """Returns (ev, res, bt). ev is the evaluate_design audit; res is the raw backtest result
-    (return series) used for IS/OOS + factor attribution. On failure returns ({error}, None, bt)."""
+    (return series) used for IS/OOS + factor attribution. On failure returns ({error}, None, bt).
+
+    regime_gate designs are unwrapped here: the BASE design is built and
+    backtested on the ACTIVE-regime months only (evaluate_design then builds its permutation
+    null on those same months — a consistent conditional test, legitimate because the gate is
+    frozen in the prereg), episode entry/exit costs are charged, and the FULL-PERIOD harvest
+    view (flat months = 0) is attached as ev['regime_gate']. Never evaluate a gated design by
+    NaN-ing the signal: run_backtest silently splices out all-NaN dates, which overstates the
+    Sharpe by ~1/sqrt(activity_share) and freezes the book across gaps."""
     design_id = d["id"]
     bt = {**DEFAULT_BT, **d.get("bt", {})}
-    raw = CS.build_signal(fac, d["design"])
-    z = zoo.neutralize(fac, raw, size_neutral=d["design"].get("size_neutral", True))
+    bt, floor_notes = apply_cost_floors(bt)
+    if floor_notes:
+        print(f"    [cost-floor] {design_id}: " + "; ".join(floor_notes))
+
+    design = d["design"]
+    gate = None
+    if isinstance(design, dict) and design.get("type") == "regime_gate":
+        kind = str(design.get("kind", "bear")).strip().lower()
+        base_design = design.get("base")
+        if kind not in GATE_KINDS:
+            return {"design_id": design_id, "error": f"unknown regime_gate kind {kind!r}"}, None, bt
+        if not isinstance(base_design, dict) or not base_design:
+            return {"design_id": design_id, "error": "regime_gate has no base design"}, None, bt
+        if bt.get("schedule", "M") != "M":
+            return {"design_id": design_id,
+                    "error": "regime_gate v1 supports monthly schedule only"}, None, bt
+        gate = {"kind": kind, "active_when": int(design.get("active_when", 1))}
+    else:
+        base_design = design
+
+    raw = CS.build_signal(fac, base_design)
+    build_warnings = list(CS.LAST_BUILD_WARNINGS)
+    z = zoo.neutralize(fac, raw, size_neutral=base_design.get("size_neutral", True))
     f = fac.assign(_z=z)
     f = f[f["_z"].notna()]
     if len(f) < 5000:
         return {"design_id": design_id, "error": f"too few signal rows ({len(f)})"}, None, bt
+
+    gate_ctx = None
+    if gate:
+        all_dates = pd.DatetimeIndex(sorted(f["date"].unique()))
+        lab = CS.regime_label(all_dates, kind=gate["kind"])
+        known = lab.notna()
+        active = known & (lab == float(gate["active_when"]))
+        active_dates = set(all_dates[active])
+        known_dates = list(all_dates[known])
+        f = f[f["date"].isin(active_dates)]
+        n_active = f["date"].nunique()
+        if n_active < MIN_GATE_MONTHS:
+            return {"design_id": design_id,
+                    "error": f"regime_gate leaves {n_active} active months "
+                             f"(<{MIN_GATE_MONTHS}) — no honest inference"}, None, bt
+        gate_ctx = (active_dates, known_dates)
+
     res = run_backtest(f, signal="_z", n_q=bt["n_q"], long_short=bt["long_short"],
                        schedule=bt["schedule"], cost_bps=bt["cost_bps"],
                        borrow_bps=bt["borrow_bps"], band_exit=bt.get("band_exit"),
                        cap_subset=bt.get("cap_subset"), sector_balanced=bt.get("sector_balanced", False))
+    gate_info = None
+    if gate_ctx:
+        res, gate_info = apply_regime_gate(res, active_dates=gate_ctx[0],
+                                           known_dates=gate_ctx[1], bt=bt)
     ev = evaluate_design(res, f, design_id, n_trials=n_trials, n_perm=n_perm)
+    if gate_info:
+        ev["regime_gate"] = {**gate, **gate_info}
+    if floor_notes:
+        ev["cost_floor_notes"] = floor_notes
+    if build_warnings:
+        ev["build_warnings"] = build_warnings
+    # Retail-implementability disclosure (all designs): what this book means at small,
+    # capacity-constrained account scale. Diversified quantile books are ETF-like tilts;
+    # the harvestable expression is the LO book or a pre-registered concentrated variant.
+    # (Deliberately qualitative here — no specific account size is asserted anywhere.)
+    avg_n = ev.get("avg_n_long")
+    if avg_n:
+        ev["retail_note"] = {
+            "avg_n_long": avg_n,
+            "note": "fractional shares make small slices feasible even at a large avg_n_long, "
+                    "but idiosyncratic-risk-bearing concentrated implementations (top-N) are "
+                    "NOT what this test measures — concentration is a separate pre-registered "
+                    "design",
+        }
     return ev, res, bt
+
+
+def compute_design(fac, d: dict, *, all_recs: list, fam_n: dict, n_trials: int,
+                   n_perm: int, oos_boundary: str) -> dict:
+    """The pure, side-effect-free per-design unit: build+backtest+audit+enhancement+metrics.
+
+    Writes NOTHING (no registry, no files) and returns a JSON-serializable result dict — so it can
+    be reused verbatim by BOTH the serial `_run` loop AND the parallel executor (parallel_research)
+    running in a process pool. Keeping this one function the single source of the compute guarantees
+    the parallel path produces byte-identical numbers/verdicts to the serial path.
+
+    Returns on success: {design_id, verdict, class, metrics, p_value, d_n_trials, bt, ev}
+    Returns on a handled build error: {design_id, error, d_n_trials, bt}.
+    (An unexpected exception is left to the caller to catch, exactly as the serial loop did.)"""
+    bt_pre = {**DEFAULT_BT, **d.get("bt", {})}
+    bt_pre, _ = apply_cost_floors(bt_pre)
+    d_n_trials = fam_n.get(_family(bt_pre), n_trials)   # deflate by this design's universe family
+    ev, res, bt = run_design(fac, d, n_trials=d_n_trials, n_perm=n_perm)
+    if "error" in ev:
+        return {"design_id": d["id"], "error": ev["error"], "d_n_trials": d_n_trials, "bt": bt}
+
+    # --- enhancement layer: IS/OOS, factor attribution, refined verdict --- (verbatim from _run)
+    io = ENH.is_oos(res, oos_boundary)
+    attr = ENH.factor_attribution(res, ENH.build_internal_factors(fac, bt))
+    base_verdict, _ = _verdict(ev)
+    verdict, reasons = ENH.refine_verdict(base_verdict, io, attr)
+    klass = {"PASS": "A", "MARGINAL": "B", "NO_PASS": "C"}[verdict]
+
+    at = ev["alpha_test"]; lat = ev["long_only_alpha_test"]
+    dsr_key = next((k for k in at if k.startswith("DSR_N")), None)
+    lo_dsr_key = next((k for k in lat if k.startswith("DSR_N")), None)
+    # stricter DSR diagnostic: deflate by the REALIZED cross-trial Sharpe dispersion of this
+    # design's family (never below the null std). Reported, not gated — G4 stays frozen.
+    fam_std = _family_sharpe_std(all_recs, _family(bt))
+    dsr_xtrial = None
+    if res is not None:
+        xstd = max(float(at.get("null_std") or 0.0), fam_std or 0.0, 1e-6)
+        dsr_xtrial = round(S.deflated_sharpe(np.asarray(res["ls_net"], float),
+                                             sr_trials_std=xstd, n_trials=d_n_trials), 3)
+    metrics = {
+        "ls_net_sharpe": at["net_sharpe"], "ls_gross_sharpe": at["gross_sharpe"],
+        "ls_nw_t": at["newey_west_t"], "ls_psr_med": at["PSR_vs_null_median"],
+        "ls_psr_p95": at["PSR_vs_null_p95"], "ls_dsr": at.get(dsr_key),
+        "null_median": at["null_median"], "null_p95": at["null_p95"], "null_p": at["p_value"],
+        "lo_active_sharpe": lat["net_sharpe"], "lo_nw_t": lat["newey_west_t"],
+        "lo_psr_med": lat["PSR_vs_null_median"], "lo_psr_p95": lat["PSR_vs_null_p95"],
+        "lo_dsr": lat.get(lo_dsr_key),
+        "S9_sharpe": ev["S9_sharpe"], "sharpe_zero_be_bps": ev["sharpe_zero_breakeven_bps"],
+        "max_sector_share": ev["max_sector_share"], "avg_turnover": ev["avg_turnover"],
+        "long_only_find": ev["long_only_find"],
+        "ls_is_sharpe": io.get("ls_is_sharpe"), "ls_oos_sharpe": io.get("ls_oos_sharpe"),
+        "lo_is_sharpe": io.get("lo_is_sharpe"), "lo_oos_sharpe": io.get("lo_oos_sharpe"),
+        "oos_consistent": io.get("oos_consistent"),
+        "resid_alpha_ann": attr.get("alpha_ann"), "resid_alpha_t": attr.get("alpha_t"),
+        "factor_r2": attr.get("r2"), "factor_betas": attr.get("betas"),
+        "downgrade_reasons": reasons,
+        "ls_dsr_xtrial": dsr_xtrial,
+        "cost_floor_notes": ev.get("cost_floor_notes") or [],
+        "build_warnings": ev.get("build_warnings") or [],
+    }
+    if ev.get("regime_gate"):
+        rg = ev["regime_gate"]
+        metrics["regime_gate"] = {
+            "kind": rg.get("kind"), "active_when": rg.get("active_when"),
+            "activity_share": rg.get("activity_share"), "n_episodes": rg.get("n_episodes"),
+            "full_net_sharpe": (rg.get("full_period") or {}).get("net_sharpe"),
+            "full_nw_t": (rg.get("full_period") or {}).get("newey_west_t"),
+        }
+    ev["is_oos"] = io; ev["factor_attribution"] = attr; ev["verdict_refine"] = reasons
+    try:
+        panel_fp = CS.panel_fingerprint()      # cached per process; workers return it to the
+    except Exception:                          # writeback so the MAIN process never has to
+        panel_fp = None                        # load the panel just to stamp results (F7)
+    return {"design_id": d["id"], "verdict": verdict, "class": klass, "metrics": metrics,
+            "p_value": at["p_value"], "d_n_trials": d_n_trials, "bt": bt, "ev": ev,
+            "panel_fp": panel_fp}
 
 
 def main(argv=None):
@@ -163,6 +451,32 @@ def _family(bt: dict) -> str:
     return ((bt or {}).get("cap_subset")) or "full"
 
 
+def _family_sharpe_std(recs: list[dict], fam: str) -> float | None:
+    """Realized cross-trial dispersion of net Sharpe within a universe family — the Bailey-LdP
+    DSR wants the variance of estimated Sharpes ACROSS THE ACTUAL TRIALS. The permutation-null
+    std (~0.25 annualized on this panel) understates it (realized ≈ 0.41 across the first 117
+    trials), so the frozen G4 DSR is the LENIENT bound; ls_dsr_xtrial (reported, not gated)
+    deflates by max(null_std, realized_std) and is the stricter honest diagnostic."""
+    vals = []
+    for r in recs:
+        if _family(r.get("params") or {}) != fam:
+            continue
+        m = r.get("metrics") or {}
+        for k in ("ls_net_sharpe", "ls_sharpe"):
+            v = m.get(k)
+            if v is None:
+                continue
+            try:
+                vals.append(float(v))
+                break
+            except (TypeError, ValueError):
+                pass
+    if len(vals) < 8:
+        return None
+    arr = np.asarray(vals, float)
+    return float(arr.std())
+
+
 def _run(spec, cycle_id, designs, phash, oos_boundary, out_dir, a):
     from collections import Counter
     all_recs = REG.load_all()
@@ -177,19 +491,29 @@ def _run(spec, cycle_id, designs, phash, oos_boundary, out_dir, a):
           f"DSR n_trials by family [{fam_summary}] (cumulative {n_trials}) | OOS split {oos_boundary}")
 
     fac = CS.get_panel()
-    existing_canon = {r.get("canonical"): r for r in all_recs if r.get("canonical")}
-    existing_dedup = {r.get("dedup_key"): r for r in all_recs}
+    # canonical_map recomputes keys from (signal_spec, params) too, so records written under an
+    # older key normalization still block a re-test; a dedup_key (free-text) hit only blocks a
+    # design when the SAME DIRECTION (universe/cadence/construction) was already tested.
+    existing_canon = REG.canonical_map(all_recs)
+    existing_dedup: dict = {}
+    for r in all_recs:
+        if r.get("dedup_key"):
+            existing_dedup.setdefault(r["dedup_key"], []).append(r)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     results = []
     pvals_idx = []                                   # (results-index, p) for BH-FDR
+    panel_fp = None                                  # filled from the first computed design (F7)
 
     for d in designs:
         bt = {**DEFAULT_BT, **d.get("bt", {})}
+        bt, _floor_preview = apply_cost_floors(bt)   # dedup on the bt that would actually run
         canon = REG.canonical_key(d["design"], bt)
         dk = REG.dedup_key(d.get("family", "combo"),
                            d.get("signal_spec") or json.dumps(d["design"], sort_keys=True))
-        prev = existing_canon.get(canon) or existing_dedup.get(dk)
+        same_dir = [r for r in existing_dedup.get(dk, [])
+                    if REG.direction_of(r.get("params") or {}) == REG.direction_of(bt)]
+        prev = existing_canon.get(canon) or (same_dir[0] if same_dir else None)
         if prev and not a.force:
             print(f"  SKIP {d['id']:32s} already tested -> {prev.get('idea_id')} "
                   f"[{prev.get('verdict')}] (use --force to re-test)")
@@ -198,54 +522,28 @@ def _run(spec, cycle_id, designs, phash, oos_boundary, out_dir, a):
             continue
         print(f"  testing {d['id']} ...", flush=True)
         try:
-            d_n_trials = fam_n.get(_family(bt), n_trials)   # deflate by this design's universe family
-            ev, res, bt = run_design(fac, d, n_trials=d_n_trials, n_perm=a.n_perm)
+            cr = compute_design(fac, d, all_recs=all_recs, fam_n=fam_n,
+                                n_trials=n_trials, n_perm=a.n_perm, oos_boundary=oos_boundary)
         except Exception as e:
             print(f"    ERROR {d['id']}: {e}")
             results.append({"design_id": d["id"], "error": str(e)})
             continue
-        if "error" in ev:
-            print(f"    {d['id']}: {ev['error']}")
-            results.append(ev)
+        if "error" in cr:
+            print(f"    {d['id']}: {cr['error']}")
+            results.append({"design_id": d["id"], "error": cr["error"]})
             continue
 
-        # --- enhancement layer: IS/OOS, factor attribution, refined verdict ---
-        io = ENH.is_oos(res, oos_boundary)
-        attr = ENH.factor_attribution(res, ENH.build_internal_factors(fac, bt))
-        base_verdict, _ = _verdict(ev)
-        verdict, reasons = ENH.refine_verdict(base_verdict, io, attr)
-        klass = {"PASS": "A", "MARGINAL": "B", "NO_PASS": "C"}[verdict]
+        verdict, klass, metrics, ev = cr["verdict"], cr["class"], cr["metrics"], cr["ev"]
+        panel_fp = panel_fp or cr.get("panel_fp")
+        reasons = metrics.get("downgrade_reasons") or []
+        print(f"    {d['id']:30s} LS {metrics['ls_net_sharpe']:+.2f}(t{metrics['ls_nw_t']:+.1f}) "
+              f"LO {metrics['lo_active_sharpe']:+.2f} | IS/OOS LO {metrics['lo_is_sharpe']}/{metrics['lo_oos_sharpe']} "
+              f"| resid-α t {metrics['resid_alpha_t']} | DSR {metrics['ls_dsr']} (xtrial {metrics['ls_dsr_xtrial']})"
+              f" -> [{verdict}]" + (f"  ({'; '.join(reasons)})" if reasons else ""))
 
-        at = ev["alpha_test"]; lat = ev["long_only_alpha_test"]
-        dsr_key = next((k for k in at if k.startswith("DSR_N")), None)
-        lo_dsr_key = next((k for k in lat if k.startswith("DSR_N")), None)
-        metrics = {
-            "ls_net_sharpe": at["net_sharpe"], "ls_gross_sharpe": at["gross_sharpe"],
-            "ls_nw_t": at["newey_west_t"], "ls_psr_med": at["PSR_vs_null_median"],
-            "ls_psr_p95": at["PSR_vs_null_p95"], "ls_dsr": at.get(dsr_key),
-            "null_median": at["null_median"], "null_p95": at["null_p95"], "null_p": at["p_value"],
-            "lo_active_sharpe": lat["net_sharpe"], "lo_nw_t": lat["newey_west_t"],
-            "lo_psr_med": lat["PSR_vs_null_median"], "lo_psr_p95": lat["PSR_vs_null_p95"],
-            "lo_dsr": lat.get(lo_dsr_key),
-            "S9_sharpe": ev["S9_sharpe"], "sharpe_zero_be_bps": ev["sharpe_zero_breakeven_bps"],
-            "max_sector_share": ev["max_sector_share"], "avg_turnover": ev["avg_turnover"],
-            "long_only_find": ev["long_only_find"],
-            # NEW: IS/OOS + factor attribution
-            "ls_is_sharpe": io.get("ls_is_sharpe"), "ls_oos_sharpe": io.get("ls_oos_sharpe"),
-            "lo_is_sharpe": io.get("lo_is_sharpe"), "lo_oos_sharpe": io.get("lo_oos_sharpe"),
-            "oos_consistent": io.get("oos_consistent"),
-            "resid_alpha_ann": attr.get("alpha_ann"), "resid_alpha_t": attr.get("alpha_t"),
-            "factor_r2": attr.get("r2"), "factor_betas": attr.get("betas"),
-            "downgrade_reasons": reasons,
-        }
-        print(f"    {d['id']:30s} LS {at['net_sharpe']:+.2f}(t{at['newey_west_t']:+.1f}) "
-              f"LO {lat['net_sharpe']:+.2f} | IS/OOS LO {io.get('lo_is_sharpe')}/{io.get('lo_oos_sharpe')} "
-              f"| resid-α t {attr.get('alpha_t')} | DSR {at.get(dsr_key)} -> [{verdict}]"
-              + (f"  ({'; '.join(reasons)})" if reasons else ""))
-
-        ev["is_oos"] = io; ev["factor_attribution"] = attr; ev["verdict_refine"] = reasons
-        (out_dir / f"{d['id']}.json").write_text(json.dumps(ev, indent=2), encoding="utf-8")
-        pvals_idx.append((len(results), at["p_value"]))
+        detail_path = out_dir / f"{_safe_filename(d['id'])}.json"
+        detail_path.write_text(json.dumps(ev, indent=2), encoding="utf-8")
+        pvals_idx.append((len(results), cr["p_value"]))
         results.append({"design_id": d["id"], "verdict": verdict, "class": klass, **metrics})
 
         REG.add_record(REG.make_record(
@@ -255,9 +553,11 @@ def _run(spec, cycle_id, designs, phash, oos_boundary, out_dir, a):
             hypothesis=d.get("hypothesis", ""),
             signal_spec=d.get("signal_spec") or json.dumps(d["design"], sort_keys=True),
             canonical=canon, panel_cols=d.get("panel_cols", []), engine="factor_lab",
-            params=bt, n_trials_dsr=d_n_trials, metrics=metrics, gates=ev.get("gates", {}),
+            params=cr["bt"], n_trials_dsr=cr["d_n_trials"], metrics=metrics, gates=ev.get("gates", {}),
             classification=klass, verdict=verdict, notes=d.get("hypothesis", ""),
-            prereg_hash=phash, report_path=str((out_dir / f"{d['id']}.json")), cycle_id=cycle_id))
+            prereg_hash=phash, report_path=str(detail_path), cycle_id=cycle_id,
+            gates_hash=GATES_M.gates_hash(),
+            panel_hash=(cr.get("panel_fp") or {}).get("content_hash", "")))
 
     # within-cycle Benjamini-Hochberg FDR on the gross-spread permutation p-values
     if pvals_idx:
@@ -267,7 +567,8 @@ def _run(spec, cycle_id, designs, phash, oos_boundary, out_dir, a):
 
     (out_dir / "_cycle_results.json").write_text(
         json.dumps({"cycle_id": cycle_id, "prereg_hash": phash, "n_trials": n_trials,
-                    "oos_boundary": oos_boundary, "results": results}, indent=2), encoding="utf-8")
+                    "oos_boundary": oos_boundary, "env": _env_stamp(panel_fp),
+                    "results": results}, indent=2), encoding="utf-8")
     _write_summary(out_dir, cycle_id, phash, n_trials, oos_boundary, results)
     try:
         import build_report
@@ -276,7 +577,11 @@ def _run(spec, cycle_id, designs, phash, oos_boundary, out_dir, a):
         print(f"report -> {out_dir / 'report.html'}  (index -> {REPORTS / 'index.html'})")
     except Exception as e:
         print(f"  (report generation skipped: {e})")
-    # promote any genuine PASS-tier alpha into alpha_harness/truealpha/
+    # promote any genuine PASS-tier alpha into alpha_harness/truealpha/.
+    # NOTE (2026-07-05): this DIRECT promotion is the MANUAL/CLI path only — a human is running
+    # the cycle and sees the result. The autonomous paths (parallel drain + deterministic worker,
+    # parallel_research.py) defer promotion until the adversarial supervisor refutation clears
+    # the survivor and no anomaly quarantine fired (_finalize_promotion).
     n_true = _promote_truealpha(cycle_id, designs, results, out_dir)
     n_pass = sum(1 for r in results if r.get("verdict") == "PASS")
     n_marg = sum(1 for r in results if r.get("verdict") == "MARGINAL")
@@ -309,9 +614,9 @@ def _promote_truealpha(cycle_id, designs, results, out_dir) -> int:
     for r in passes:
         did = r["design_id"]
         d = dmap.get(did, {})
-        slot = TA / f"{cycle_id}__{did}"
+        slot = TA / _safe_filename(f"{cycle_id}__{did}")
         slot.mkdir(parents=True, exist_ok=True)
-        src = out_dir / f"{did}.json"
+        src = out_dir / f"{_safe_filename(did)}.json"
         if src.exists():
             (slot / "eval.json").write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
         (slot / "DESIGN.json").write_text(json.dumps(d, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -324,7 +629,8 @@ def _promote_truealpha(cycle_id, designs, results, out_dir) -> int:
             f"- L/S net Sharpe {r.get('ls_net_sharpe')} (NW t {r.get('ls_nw_t')}); long-only-active {r.get('lo_active_sharpe')} (t {r.get('lo_nw_t')})",
             f"- **Residual alpha** (factor-adjusted MKT/VAL/MOM/QUAL/SIZE): {r.get('resid_alpha_ann')}/yr, t {r.get('resid_alpha_t')} — i.e. NOT rentable factor beta",
             f"- IS/OOS long-only Sharpe {r.get('lo_is_sharpe')} / {r.get('lo_oos_sharpe')} (OOS-consistent: {r.get('oos_consistent')})",
-            f"- DSR {r.get('ls_dsr')} (deflated by the cumulative trial count); BH-FDR q {r.get('bh_q')}",
+            f"- DSR {r.get('ls_dsr')} (deflated by the cumulative trial count); stricter cross-trial "
+            f"DSR {r.get('ls_dsr_xtrial')} (realized trial dispersion); BH-FDR q {r.get('bh_q')}",
             f"- Sharpe-zero break-even {r.get('sharpe_zero_be_bps')} bps vs 25 assumed; turnover {r.get('avg_turnover')}; max sector {r.get('max_sector_share')}",
             f"- factor betas: {r.get('factor_betas')}", "",
             "## Mandatory next steps BEFORE any capital (human-gated; no auto-trading)",

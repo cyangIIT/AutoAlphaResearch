@@ -27,13 +27,16 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
-REPORTS = ROOT / "reports"
+REPORTS = Path(os.environ.get("ALPHA_REPORTS_DIR", str(ROOT / "reports")))
 
 _NUM_KEYS = ("total_cost_usd", "input_tokens", "output_tokens",
              "cache_read_input_tokens", "cache_creation_input_tokens",
              "duration_ms", "num_turns")
 _STR_KEYS = ("model", "session_id")
-STAGES = ("scout", "validation", "data_unlock")
+# refute/digest split out of "validation" and review/translate added 2026-07-05 (F1/F5) so the
+# spend-by-stage panel attributes frontier-tier spend honestly. build_report/dashboard aggregate
+# whatever stage strings appear, so extending this tuple is the only change needed.
+STAGES = ("scout", "validation", "data_unlock", "refute", "digest", "review", "translate")
 
 
 def _state_dir() -> Path:
