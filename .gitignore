@@ -32,3 +32,7 @@ reports/CYCLE_*/report_narrative.json
 reports/CYCLE_*/_run.log
 reports/index.html
 truealpha/
+
+# examples/ regenerate their own data when run (*.parquet already excluded above); the
+# provenance metadata is per-run and not meant to be tracked, only the written-up report is
+examples/**/*_meta.json

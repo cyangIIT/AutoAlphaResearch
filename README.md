@@ -168,6 +168,8 @@ prompts/
   program_review_prompt.md    ← the research-lead brief (Track E)
 reports/
   CYCLE_2026-06-27/           ← ONE example cycle report (see below)
+examples/
+  crypto_venue/               ← a NEW venue, onboarded end to end, fully runnable (see below)
 ```
 
 ### Intentionally **not** included
@@ -187,6 +189,20 @@ conditioning, momentum-crash conditioning, macro regime rotation — all fully c
 NO_PASS**. Two independent adversarial reviews confirm the negative result is *honest, not a bug*,
 and the cycle even documents a harness bug it caught and fixed. It is included precisely because
 it shows the machinery working on public factors — with **no proprietary edge exposed.**
+
+### Onboarding a new venue — fully runnable, no proprietary anything
+
+[`examples/crypto_venue/`](examples/crypto_venue/) is a different kind of example: **not** an
+excerpt of the private engine, but a complete, self-contained pair of scripts that fetch real
+BTC/ETH perpetual-futures funding-rate data from a free public archive and test the classic
+funding-rate-carry hypothesis with the same discipline as everywhere else in this repo. Nothing
+in it is proprietary, so it can be — and is — 100% runnable as-is. The real, unedited result:
+**MARGINAL**. The historical edge is real (Sharpe 1.84, OOS-consistent, survives a bootstrap
+significance test) — and a recent-regime check the historical Sharpe alone can't see shows the
+funding regime has gone quiet in the last 180 days. Read
+[`examples/crypto_venue/EXAMPLE_REPORT.md`](examples/crypto_venue/EXAMPLE_REPORT.md) for the
+full write-up, including a real bug the fetch script hit (an undocumented archive format change
+partway through Binance's own historical data) and how it was handled.
 
 ---
 
